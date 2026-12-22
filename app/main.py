@@ -56,7 +56,7 @@ DASHBOARD = """
 <body>
 <header>
     <h1>📦 Inventario App</h1>
-    <p>Dashboard de control de productos</p>
+    <p>Dashboard de control de productos — Desplegado en AWS EC2</p>
 </header>
 <main>
     <section class="cards">
