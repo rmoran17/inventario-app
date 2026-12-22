@@ -1,0 +1,144 @@
+# ============================================================================
+# Pipeline CI/CD — Inventario Express
+# lint -> test -> build_image (Container Registry) -> deploy_ec2 (despliegue real)
+# ============================================================================
+
+stages:
+  - lint
+  - test
+  - build
+  - deploy
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  IMAGEN: "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+  CONTENEDOR: "inventario"
+  PUERTO_APP: "5000"
+  SSH_OPTS: "-o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+
+cache:
+  key:
+    files:
+      - requirements-dev.txt
+  paths:
+    - .cache/pip
+
+# ---------------------------------------------------------------- plantillas
+.python_base:
+  image: python:3.12-slim
+  before_script:
+    - python -V
+    - pip install --upgrade pip
+    - pip install -r requirements-dev.txt
+
+# ------------------------------------------------------------------ 1. LINT
+lint:
+  extends: .python_base
+  stage: lint
+  script:
+    - flake8 app tests
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+# ------------------------------------------------------------------ 2. TEST
+test:
+  extends: .python_base
+  stage: test
+  script:
+    - pytest -v --junitxml=report.xml
+  artifacts:
+    when: always
+    paths:
+      - report.xml
+    reports:
+      junit: report.xml
+    expire_in: 1 week
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+# ------------------------------------------------------- 3. BUILD + REGISTRY
+build_image:
+  stage: build
+  image: docker:27
+  services:
+    - name: docker:27-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "/certs/client"
+  before_script:
+    - docker info
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+  script:
+    - docker build --pull -t "$IMAGEN" -t "$CI_REGISTRY_IMAGE:latest" .
+    # Prueba de humo: la imagen debe arrancar y responder antes de publicarse
+    - docker run -d --name humo "$IMAGEN"
+    - sleep 8
+    - docker exec humo python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:5000/api/status',timeout=5).read().decode())"
+    - docker logs humo
+    - docker rm -f humo
+    - docker push "$IMAGEN"
+    - docker push "$CI_REGISTRY_IMAGE:latest"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "develop"'
+
+# ---------------------------------------------------- 4. DEPLOY REAL EN EC2
+deploy_ec2:
+  stage: deploy
+  image: alpine:3.20
+  resource_group: ec2-produccion        # evita dos despliegues simultáneos
+  environment:
+    name: produccion
+    url: http://$EC2_HOST
+  before_script:
+    - apk add --no-cache openssh-client curl bash
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - |
+      if [ -f "${SSH_PRIVATE_KEY:-}" ]; then
+        cp "$SSH_PRIVATE_KEY" ~/.ssh/id_deploy
+      elif [ -n "${SSH_PRIVATE_KEY:-}" ]; then
+        printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+      else
+        echo "ERROR: falta la variable CI/CD SSH_PRIVATE_KEY" >&2
+        exit 1
+      fi
+    - chmod 600 ~/.ssh/id_deploy
+    - |
+      if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
+        echo "$SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+      else
+        ssh-keyscan -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+      fi
+    - chmod 644 ~/.ssh/known_hosts
+    - eval "$(ssh-agent -s)"
+    - ssh-add ~/.ssh/id_deploy
+  script:
+    # 1) Se envía el script versionado al servidor
+    - scp $SSH_OPTS scripts/deploy_ec2.sh "$EC2_USER@$EC2_HOST:/tmp/deploy_ec2.sh"
+    # 2) Autenticación del servidor contra el registry (token por stdin, no queda en el historial)
+    - echo "$REGISTRY_DEPLOY_TOKEN" | ssh $SSH_OPTS "$EC2_USER@$EC2_HOST"
+        "docker login -u '$REGISTRY_DEPLOY_USER' --password-stdin '$CI_REGISTRY'"
+    # 3) Despliegue con health check y rollback automático
+    - ssh $SSH_OPTS "$EC2_USER@$EC2_HOST"
+        "IMAGEN='$IMAGEN' CONTENEDOR='$CONTENEDOR' PUERTO_APP='$PUERTO_APP' bash /tmp/deploy_ec2.sh"
+    # 4) Se recupera la bitácora como artefacto y se verifica desde fuera del servidor
+    - scp $SSH_OPTS "$EC2_USER@$EC2_HOST:inventario/deploy.log" ./deploy.log
+    - echo "Verificación pública:"
+    - curl -fsS --retry 5 --retry-delay 5 "http://$EC2_HOST/api/status"
+    - echo ""
+    - curl -fsS "http://$EC2_HOST/api/productos"
+  artifacts:
+    when: always
+    paths:
+      - deploy.log
+    expire_in: 1 week
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: manual
+      allow_failure: true

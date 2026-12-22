@@ -1,0 +1,164 @@
+name: CI/CD Inventario Express
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["main", "develop"]
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: 1. Lint (flake8)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.txt
+      - run: |
+          python -V
+          pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          flake8 app tests
+
+  test:
+    name: 2. Test (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.txt
+      - run: |
+          python -V
+          pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pytest -v --junitxml=report.xml
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-report
+          path: report.xml
+
+  build_image:
+    name: 3. Build + GHCR
+    needs: [lint, test]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Calcular etiquetas de imagen
+        id: meta
+        run: |
+          REPO_LC=$(printf '%s' "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA="${GITHUB_SHA::8}"
+          echo "image=ghcr.io/${REPO_LC}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image_latest=ghcr.io/${REPO_LC}:latest" >> "$GITHUB_OUTPUT"
+
+      - name: Login en GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Construir, probar (humo) y publicar imagen
+        env:
+          IMAGEN: ${{ steps.meta.outputs.image }}
+          IMAGEN_LATEST: ${{ steps.meta.outputs.image_latest }}
+        run: |
+          docker build --pull \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            -t "$IMAGEN" -t "$IMAGEN_LATEST" .
+          docker run -d --name humo "$IMAGEN"
+          sleep 8
+          docker exec humo python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:5000/api/status',timeout=5).read().decode())"
+          docker logs humo
+          docker rm -f humo
+          docker push "$IMAGEN"
+          docker push "$IMAGEN_LATEST"
+
+  deploy_ec2:
+    name: 4. Deploy real en EC2
+    needs: [build_image]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/develop' && github.event_name == 'workflow_dispatch'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: ec2-produccion
+      cancel-in-progress: false
+    environment:
+      name: produccion
+      url: http://${{ secrets.EC2_HOST }}
+    env:
+      IMAGEN: ${{ needs.build_image.outputs.image }}
+      CONTENEDOR: inventario
+      PUERTO_APP: "5000"
+      EC2_HOST: ${{ secrets.EC2_HOST }}
+      EC2_USER: ${{ secrets.EC2_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+      REGISTRY_DEPLOY_USER: ${{ secrets.REGISTRY_DEPLOY_USER }}
+      REGISTRY_DEPLOY_TOKEN: ${{ secrets.REGISTRY_DEPLOY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar SSH
+        run: |
+          if [ -z "${EC2_HOST:-}" ] || [ -z "${EC2_USER:-}" ] || [ -z "${SSH_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: faltan secrets obligatorios (EC2_HOST, EC2_USER o SSH_PRIVATE_KEY)." >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' >> "$HOME/.ssh/known_hosts"
+          else
+            ssh-keyscan -H "$EC2_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          fi
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+      - name: Desplegar en EC2 y verificar
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SSH_OPTS="-i $HOME/.ssh/id_deploy -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+          scp $SSH_OPTS scripts/deploy_ec2.sh "$EC2_USER@$EC2_HOST:/tmp/deploy_ec2.sh"
+
+          REG_USER="${REGISTRY_DEPLOY_USER:-$GH_ACTOR}"
+          REG_PASS="${REGISTRY_DEPLOY_TOKEN:-$GH_TOKEN}"
+          printf '%s' "$REG_PASS" | ssh $SSH_OPTS "$EC2_USER@$EC2_HOST" \
+            "docker login ghcr.io -u '$REG_USER' --password-stdin"
+
+          ssh $SSH_OPTS "$EC2_USER@$EC2_HOST" \
+            "IMAGEN='$IMAGEN' CONTENEDOR='$CONTENEDOR' PUERTO_APP='$PUERTO_APP' bash /tmp/deploy_ec2.sh"
+
+          echo "Verificación pública:"
+          curl -fsS --retry 5 --retry-delay 5 "http://$EC2_HOST/api/status"
+          echo ""
+          curl -fsS "http://$EC2_HOST/api/productos"
+
+      - name: Descargar bitácora deploy.log
+        if: always()
+        run: |
+          SSH_OPTS="-i $HOME/.ssh/id_deploy -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+          scp $SSH_OPTS "$EC2_USER@$EC2_HOST:inventario/deploy.log" ./deploy.log || true
+
+      - name: Subir artefacto deploy.log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-log
+          path: deploy.log
+          if-no-files-found: ignore
