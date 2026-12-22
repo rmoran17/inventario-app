@@ -112,17 +112,26 @@ jobs:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
-          if [ -z "${EC2_HOST:-}" ] || [ -z "${EC2_USER:-}" ] || [ -z "${SSH_PRIVATE_KEY:-}" ]; then
+          EC2_HOST=$(printf '%s' "${EC2_HOST:-}" | tr -d '\r\n ')
+          EC2_USER=$(printf '%s' "${EC2_USER:-}" | tr -d '\r\n ')
+          if [ -z "$EC2_HOST" ] || [ -z "$EC2_USER" ] || [ -z "${SSH_PRIVATE_KEY:-}" ]; then
             echo "ERROR: faltan secrets obligatorios (EC2_HOST, EC2_USER o SSH_PRIVATE_KEY)." >&2
             exit 1
           fi
           mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
           printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/id_deploy"
           chmod 600 "$HOME/.ssh/id_deploy"
+
+          touch "$HOME/.ssh/known_hosts"
           if [ -n "${SSH_KNOWN_HOSTS:-}" ]; then
             printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' >> "$HOME/.ssh/known_hosts"
-          else
-            ssh-keyscan -H "$EC2_HOST" >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          fi
+          if ! ssh-keygen -F "$EC2_HOST" -f "$HOME/.ssh/known_hosts" 2>/dev/null | grep -q 'ssh-ed25519'; then
+            ssh-keyscan -T 10 -t ed25519,ecdsa,rsa -H "$EC2_HOST" >> "$HOME/.ssh/known_hosts"
+          fi
+          if [ ! -s "$HOME/.ssh/known_hosts" ]; then
+            echo "ERROR: no se pudo obtener la clave pública SSH del servidor." >&2
+            exit 1
           fi
           chmod 644 "$HOME/.ssh/known_hosts"
 
@@ -135,6 +144,8 @@ jobs:
           GH_ACTOR: ${{ github.actor }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          EC2_HOST=$(printf '%s' "$EC2_HOST" | tr -d '\r\n ')
+          EC2_USER=$(printf '%s' "$EC2_USER" | tr -d '\r\n ')
           SSH_OPTS="-i $HOME/.ssh/id_deploy -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
           scp $SSH_OPTS scripts/deploy_ec2.sh "$EC2_USER@$EC2_HOST:/tmp/deploy_ec2.sh"
 
@@ -157,7 +168,9 @@ jobs:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          if [ -n "${EC2_HOST:-}" ] && [ -n "${EC2_USER:-}" ] && [ -f "$HOME/.ssh/id_deploy" ]; then
+          EC2_HOST=$(printf '%s' "${EC2_HOST:-}" | tr -d '\r\n ')
+          EC2_USER=$(printf '%s' "${EC2_USER:-}" | tr -d '\r\n ')
+          if [ -n "$EC2_HOST" ] && [ -n "$EC2_USER" ] && [ -f "$HOME/.ssh/id_deploy" ]; then
             SSH_OPTS="-i $HOME/.ssh/id_deploy -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
             scp $SSH_OPTS "$EC2_USER@$EC2_HOST:inventario/deploy.log" ./deploy.log || true
           fi
