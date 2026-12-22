@@ -98,21 +98,19 @@ jobs:
       cancel-in-progress: false
     environment:
       name: produccion
-      url: http://${{ secrets.EC2_HOST }}
     env:
       IMAGEN: ${{ needs.build_image.outputs.image }}
       CONTENEDOR: inventario
       PUERTO_APP: "5000"
-      EC2_HOST: ${{ secrets.EC2_HOST }}
-      EC2_USER: ${{ secrets.EC2_USER }}
-      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
-      REGISTRY_DEPLOY_USER: ${{ secrets.REGISTRY_DEPLOY_USER }}
-      REGISTRY_DEPLOY_TOKEN: ${{ secrets.REGISTRY_DEPLOY_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Configurar SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
         run: |
           if [ -z "${EC2_HOST:-}" ] || [ -z "${EC2_USER:-}" ] || [ -z "${SSH_PRIVATE_KEY:-}" ]; then
             echo "ERROR: faltan secrets obligatorios (EC2_HOST, EC2_USER o SSH_PRIVATE_KEY)." >&2
@@ -130,6 +128,10 @@ jobs:
 
       - name: Desplegar en EC2 y verificar
         env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          REGISTRY_DEPLOY_USER: ${{ secrets.REGISTRY_DEPLOY_USER }}
+          REGISTRY_DEPLOY_TOKEN: ${{ secrets.REGISTRY_DEPLOY_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -151,9 +153,14 @@ jobs:
 
       - name: Descargar bitácora deploy.log
         if: always()
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
         run: |
-          SSH_OPTS="-i $HOME/.ssh/id_deploy -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
-          scp $SSH_OPTS "$EC2_USER@$EC2_HOST:inventario/deploy.log" ./deploy.log || true
+          if [ -n "${EC2_HOST:-}" ] && [ -n "${EC2_USER:-}" ] && [ -f "$HOME/.ssh/id_deploy" ]; then
+            SSH_OPTS="-i $HOME/.ssh/id_deploy -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
+            scp $SSH_OPTS "$EC2_USER@$EC2_HOST:inventario/deploy.log" ./deploy.log || true
+          fi
 
       - name: Subir artefacto deploy.log
         if: always()
